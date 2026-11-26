@@ -25,7 +25,8 @@ func NewClient(apiKey, baseURL, model string) *Client {
 
 func (c *Client) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	resp, err := c.api.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
-		Model: c.model,
+		Model:     c.model,
+		MaxTokens: 850,
 		Messages: []openai.ChatCompletionMessage{
 			{Role: openai.ChatMessageRoleSystem, Content: systemPrompt},
 			{Role: openai.ChatMessageRoleUser, Content: userPrompt},

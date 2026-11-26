@@ -14,3 +14,7 @@ bin/
 .vscode/
 .idea/
 .DS_Store
+
+# Артефакты работы агента 
+report.md
+trace.json

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"deep-research-agent/internal/agent"
+	"deep-research-agent/internal/harness"
 	"deep-research-agent/internal/llm"
 	"deep-research-agent/internal/models"
 	"deep-research-agent/internal/scraper"
@@ -21,94 +23,123 @@ import (
 func main() {
 	_ = godotenv.Load()
 
+	queryFlag := flag.String("query", "Сравни плюсы и минусы покупки MacBook Air M2 16GB б/у: частые поломки, адекватные цены и чек-лист проверки", "Исследовательский запрос")
+	outFlag := flag.String("out", "report.md", "Файл для сохранения отчета")
+	concurrencyFlag := flag.Int("workers", 3, "Максимум параллельных HTTP-воркеров")
+	flag.Parse()
+
 	apiKey := os.Getenv("LLM_API_KEY")
 	baseURL := os.Getenv("LLM_BASE_URL")
 	modelName := os.Getenv("LLM_MODEL")
-
 	if apiKey == "" {
-		log.Fatal("Ошибка: LLM_API_KEY не задан в .env")
+		log.Fatal("LLM_API_KEY не задан в .env")
 	}
 
+	// Инициализация AI Harness и компонентов агента
+	tracer := harness.NewTracer(*queryFlag)
+	pool := harness.NewSemaphorePool(*concurrencyFlag)
+
 	client := llm.NewClient(apiKey, baseURL, modelName)
-	planner := agent.NewPlanner(client)
+	planner := agent.NewPlanner(client, tracer)
 	searchClient := search.NewClient()
 	pageScraper := scraper.NewScraper()
 	synthesizer := agent.NewSynthesizer(client)
 
-	query := "Сравни плюсы и минусы покупки MacBook Air M2 16GB б/у: частые поломки, адекватные цены и чек-лист проверки"
-
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	fmt.Printf("Исходный запрос: %s\n\n", query)
-	fmt.Println("Этап 1: Генерация плана исследования...")
-
-	plan, err := planner.CreatePlan(ctx, query)
+	// 1. Декомпозиция с Self-Healing JSON парсером
+	plan, err := planner.CreatePlan(ctx, *queryFlag)
 	if err != nil {
-		log.Fatalf("Ошибка при создании плана: %v", err)
+		_ = tracer.SaveToFile("trace.json")
+		log.Fatalf("Критическая ошибка планировщика: %v", err)
 	}
 
-	fmt.Printf("План успешно сформирован. Подзапросов: %d\n", len(plan.Queries))
-	for i, q := range plan.Queries {
-		fmt.Printf("  [%d] %s (%s)\n", i+1, q.Query, q.Target)
-	}
-
-	fmt.Println("\nЭтап 2: Параллельный поиск и скрапинг страниц...")
-
+	// 2. Ограниченный конкурентный сбор с Graceful Degradation
 	g, gCtx := errgroup.WithContext(ctx)
 	var mu sync.Mutex
 	collectedResults := make([]models.QueryResearchResult, 0, len(plan.Queries))
 
-	startTime := time.Now()
-
 	for _, subQuery := range plan.Queries {
 		q := subQuery
 		g.Go(func() error {
-			// 1. Поиск ссылок
-			searchResults, err := searchClient.Search(gCtx, q.Query)
-			if err != nil {
-				log.Printf("Предупреждение: ошибка поиска для %q: %v", q.Query, err)
-				return nil
-			}
-
-			// 2. Скрапинг страниц по найденным ссылкам
-			for idx := range searchResults {
-				pageText, err := pageScraper.FetchAndExtract(gCtx, searchResults[idx].URL)
+			return pool.Execute(gCtx, func(workerCtx context.Context) error {
+				stepStart := time.Now()
+				results, err := searchClient.Search(workerCtx, q.Query)
 				if err != nil {
-					// Если сайт заблокировал или упал по таймауту, оставляем сниппет
-					continue
+					// Graceful Degradation: не роняем весь пайплайн из-за сбоя одного поискового запроса
+					tracer.RecordStep(harness.StepTrace{
+						StepName:   "search_tool:" + q.Query,
+						Status:     "degraded",
+						Attempts:   1,
+						DurationMs: time.Since(stepStart).Milliseconds(),
+						Error:      err.Error(),
+					})
+					return nil
 				}
-				searchResults[idx].Content = pageText
-			}
 
-			mu.Lock()
-			collectedResults = append(collectedResults, models.QueryResearchResult{
-				Query:   q,
-				Results: searchResults,
+				scrapedCount := 0
+				for idx := range results {
+					text, err := pageScraper.FetchAndExtract(workerCtx, results[idx].URL)
+					if err == nil && text != "" {
+						results[idx].Content = text
+						scrapedCount++
+					}
+				}
+
+				mu.Lock()
+				collectedResults = append(collectedResults, models.QueryResearchResult{
+					Query:   q,
+					Results: results,
+				})
+				mu.Unlock()
+
+				tracer.RecordStep(harness.StepTrace{
+					StepName:   "search_and_scrape",
+					Status:     "success",
+					Attempts:   1,
+					DurationMs: time.Since(stepStart).Milliseconds(),
+					Metadata: map[string]string{
+						"query":         q.Query,
+						"urls_found":    fmt.Sprintf("%d", len(results)),
+						"pages_scraped": fmt.Sprintf("%d", scrapedCount),
+					},
+				})
+				return nil
 			})
-			mu.Unlock()
-
-			fmt.Printf("  ✓ Собрано и распарсено: %s (найдено страниц: %d)\n", q.Query, len(searchResults))
-			return nil
 		})
 	}
 
-	if err := g.Wait(); err != nil {
-		log.Fatalf("Ошибка воркеров сбора: %v", err)
-	}
+	_ = g.Wait()
 
-	fmt.Printf("Сбор завершен за %v. Всего блоков с реальным контентом: %d\n", time.Since(startTime), len(collectedResults))
-
-	fmt.Println("\nЭтап 3: Синтез аналитического отчета на основе выкачанных веб-страниц...")
-	report, err := synthesizer.Synthesize(ctx, query, collectedResults)
+	// 3. Финальный синтез отчета
+	synthStart := time.Now()
+	report, err := synthesizer.Synthesize(ctx, *queryFlag, collectedResults)
 	if err != nil {
-		log.Fatalf("Ошибка при генерации отчета: %v", err)
+		tracer.RecordStep(harness.StepTrace{
+			StepName:   "synthesizer",
+			Status:     "failed",
+			Attempts:   1,
+			DurationMs: time.Since(synthStart).Milliseconds(),
+			Error:      err.Error(),
+		})
+		_ = tracer.SaveToFile("trace.json")
+		log.Fatalf("Ошибка синтеза отчета: %v", err)
 	}
 
-	fileName := "report.md"
-	if err := os.WriteFile(fileName, []byte(report), 0644); err != nil {
-		log.Fatalf("Не удалось сохранить отчет: %v", err)
+	tracer.RecordStep(harness.StepTrace{
+		StepName:   "synthesizer",
+		Status:     "success",
+		Attempts:   1,
+		DurationMs: time.Since(synthStart).Milliseconds(),
+	})
+
+	if err := os.WriteFile(*outFlag, []byte(report), 0644); err != nil {
+		log.Fatalf("Ошибка записи отчета: %v", err)
+	}
+	if err := tracer.SaveToFile("trace.json"); err != nil {
+		log.Printf("Не удалось сохранить trace.json: %v", err)
 	}
 
-	fmt.Printf("✓ Актуальный отчет сохранен в %s\n", fileName)
+	fmt.Printf("\nГотово! Отчет: %s | Телеметрия выполнения: trace.json\n", *outFlag)
 }

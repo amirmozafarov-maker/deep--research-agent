@@ -2,51 +2,41 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"strings"
 
+	"deep-research-agent/internal/harness"
 	"deep-research-agent/internal/llm"
 	"deep-research-agent/internal/models"
 )
 
 const plannerSystemPrompt = `
-Ты — планировщик аналитических исследований. Твоя задача:
-1. Принять сложный запрос пользователя.
-2. Декомпозировать его на 3-4 точных поисковых запроса для поисковика.
-3. Ответить ИСКЛЮЧИТЕЛЬНО валидным JSON-объектом следующего формата (без markdown-тегов и обратных кавычек):
+Ты — модуль планирования исследовательского AI-агента.
+Разбей запрос пользователя на 3-4 точных поисковых подзапроса.
+Верни ответ СТРОГО в формате JSON:
 {
+  "original_query": "...",
   "queries": [
-    {"query": "текст поискового запроса", "target": "какой факт мы проверяем"}
+    {"query": "поисковый запрос", "target": "цель поиска"}
   ]
 }
 `
 
 type Planner struct {
-	llm *llm.Client
+	llm    *llm.Client
+	tracer *harness.Tracer
 }
 
-func NewPlanner(llmClient *llm.Client) *Planner {
-	return &Planner{llm: llmClient}
+func NewPlanner(llmClient *llm.Client, tracer *harness.Tracer) *Planner {
+	return &Planner{llm: llmClient, tracer: tracer}
 }
 
-func (p *Planner) CreatePlan(ctx context.Context, userQuery string) (*models.ResearchPlan, error) {
-	rawJSON, err := p.llm.Complete(ctx, plannerSystemPrompt, userQuery)
-	if err != nil {
-		return nil, fmt.Errorf("planner failed: %w", err)
-	}
-
-	cleanedJSON := strings.TrimSpace(rawJSON)
-	cleanedJSON = strings.TrimPrefix(cleanedJSON, "```json")
-	cleanedJSON = strings.TrimPrefix(cleanedJSON, "```")
-	cleanedJSON = strings.TrimSuffix(cleanedJSON, "```")
-	cleanedJSON = strings.TrimSpace(cleanedJSON)
-
-	var plan models.ResearchPlan
-	if err := json.Unmarshal([]byte(cleanedJSON), &plan); err != nil {
-		return nil, fmt.Errorf("failed to parse JSON (%s): %w", cleanedJSON, err)
-	}
-
-	plan.OriginalQuery = userQuery
-	return &plan, nil
+func (p *Planner) CreatePlan(ctx context.Context, query string) (models.ResearchPlan, error) {
+	return harness.GenerateStructured[models.ResearchPlan](
+		ctx,
+		p.llm,
+		p.tracer,
+		"planner_decomposition",
+		plannerSystemPrompt,
+		query,
+		3, // До 3 попыток с обратной связью при ошибке JSON
+	)
 }
